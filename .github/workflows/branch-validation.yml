@@ -1,0 +1,150 @@
+name: LLVM translation validation
+on:
+  push:
+    branches:
+      - 'test/llvm70-379-431f0e1-20261202'
+permissions:
+  actions: read
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: 431f0e1671705ca7e6bdadf5400f718bf0b8b848
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Prepare tools
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = 431f0e1671705ca7e6bdadf5400f718bf0b8b848
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          python -m pip install 'pytest>=8,<9' filecheck cffi ml-dtypes lit==23.1.3 nvidia-cuda-nvcc-cu12==12.9.86 nvidia-cuda-nvrtc-cu12==12.9.86
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          repository: NVIDIA/numba-cuda-mlir
+          run-id: 45502184535
+          artifact-ids: 14972210609
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/modern
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          repository: NVIDIA/numba-cuda-mlir
+          run-id: 45502184535
+          artifact-ids: 14970854340
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/llvm7
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          repository: NVIDIA/numba-cuda-mlir
+          run-id: 45502184535
+          artifact-ids: 14972820893
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/wheel
+      - name: Install matching dependency inputs
+        run: |
+          set -euo pipefail
+          sha256sum "$RUNNER_TEMP"/wheel/*.whl "$RUNNER_TEMP"/llvm7/lib/libLLVM-7.so
+          python -m pip install "$RUNNER_TEMP"/wheel/*.whl 'cuda-toolkit[cudart]==13.4.2'
+          python - <<'PY'
+          import shutil
+          from pathlib import Path
+          import numba_cuda_mlir
+          destination = Path(numba_cuda_mlir.__file__).parent
+          shutil.copytree(Path('candidate/src/numba_cuda_mlir'), destination, dirs_exist_ok=True)
+          print('candidate Python sources:', destination)
+          PY
+          chmod -R u+x "$RUNNER_TEMP/modern/bin"
+          package=$(python -c 'import numba_cuda_mlir; from pathlib import Path; print(Path(numba_cuda_mlir.__file__).parent)')
+          capi="$package/_mlir/_mlir_libs/libMLIRPythonCAPI-numba_cuda_mlir.so"
+          nvvm=$(python -c 'import site; from pathlib import Path; print(next(p for r in site.getsitepackages() if (p := Path(r)/"nvidia/cuda_nvcc/nvvm/lib64/libnvvm.so").is_file()))')
+          test -f "$capi"
+          test -f "$nvvm"
+          sha256sum "$capi" "$nvvm"
+          echo "LLVM70_PACKAGE=$package" >> "$GITHUB_ENV"
+          echo "LLVM70_PYTHON_CAPI=$capi" >> "$GITHUB_ENV"
+          echo "LLVM70_LIBNVVM=$nvvm" >> "$GITHUB_ENV"
+          echo "LIBLLVM7=$RUNNER_TEMP/llvm7/lib/libLLVM-7.so" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/modern/lib:$RUNNER_TEMP/llvm7/lib:$(dirname "$nvvm"):$(dirname "$capi")" >> "$GITHUB_ENV"
+      - name: Build control and verify candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$GITHUB_WORKSPACE"
+          cd candidate
+          test "$(git rev-parse HEAD)" = 431f0e1671705ca7e6bdadf5400f718bf0b8b848
+          git diff --exit-code
+          mkdir -p "$RUNNER_TEMP/mlir-tests" "$RUNNER_TEMP/results"
+          cp tests/mlir/test_*.py tests/gpu_utils.py "$RUNNER_TEMP/mlir-tests/"
+          cp cext/mlir-llvm70/lib/LLVM70Target.cpp "$RUNNER_TEMP/candidate.cpp"
+          python - <<'PY'
+          from pathlib import Path
+          fixture=Path('../harness/.github/validation/load-volatile.mlir').read_text()
+          old='%v = llvm.load volatile %input : !llvm.ptr<1> -> i32'
+          new='%v = llvm.load volatile %input {alignment = 16 : i64} : !llvm.ptr<1> -> i32'
+          assert fixture.count(old)==1
+          Path('../harness/.github/validation/load-volatile-aligned.mlir').write_text(fixture.replace(old,new))
+          p=Path('cext/mlir-llvm70/lib/LLVM70Target.cpp')
+          source=p.read_text()
+          old='  if (loadOp.getVolatile_())\n    b.setVolatile(val, true);\n'
+          assert source.count(old)==1
+          p.write_text(source.replace(old,''))
+          PY
+          cmake -S cext/mlir-llvm70 -B "$RUNNER_TEMP/build" -G Ninja \
+            -DMLIR_DIR="$RUNNER_TEMP/modern/lib/cmake/mlir" \
+            -DLLVM_DIR="$RUNNER_TEMP/modern/lib/cmake/llvm" \
+            -DLLVM70_MLIR_PYTHON_CAPI="$LLVM70_PYTHON_CAPI" \
+            -DLLVM_EXTERNAL_LIT="$(command -v lit)" \
+            -DCMAKE_CXX_STANDARD=17 -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/build" --target MLIRToLLVM70 --parallel 2
+          sha256sum "$RUNNER_TEMP/build/lib/libMLIRToLLVM70.so"
+          cp "$RUNNER_TEMP/build/lib/libMLIRToLLVM70.so" "$LLVM70_PACKAGE/_mlir/_mlir_libs/libMLIRToLLVM70.so"
+          cmp "$RUNNER_TEMP/build/lib/libMLIRToLLVM70.so" "$LLVM70_PACKAGE/_mlir/_mlir_libs/libMLIRToLLVM70.so"
+          python "$root/harness/.github/validation/llvm70-native-check.py" \
+            "$RUNNER_TEMP/build/lib/libMLIRToLLVM70.so" "$root/harness/.github/validation/load-volatile-aligned.mlir" \
+            "$RUNNER_TEMP/results/control" --baseline
+          set +e
+          (cd "$RUNNER_TEMP" && python -m pytest -q mlir-tests/test_llvm70_translation.py) > "$RUNNER_TEMP/results/control-pytest.txt" 2>&1
+          result=$?
+          set -e
+          cat "$RUNNER_TEMP/results/control-pytest.txt"
+          test "$result" = 1
+          grep -Eq 'assert 0 == 3|assert 0 ==.*3' "$RUNNER_TEMP/results/control-pytest.txt"
+          grep -q '1 failed' "$RUNNER_TEMP/results/control-pytest.txt"
+          cp "$RUNNER_TEMP/candidate.cpp" cext/mlir-llvm70/lib/LLVM70Target.cpp
+          git diff --exit-code
+          cmake --build "$RUNNER_TEMP/build" --target MLIRToLLVM70 --parallel 2
+          sha256sum "$RUNNER_TEMP/build/lib/libMLIRToLLVM70.so" cext/mlir-llvm70/lib/LLVM70Target.cpp
+          cp "$RUNNER_TEMP/build/lib/libMLIRToLLVM70.so" "$LLVM70_PACKAGE/_mlir/_mlir_libs/libMLIRToLLVM70.so"
+          cmp "$RUNNER_TEMP/build/lib/libMLIRToLLVM70.so" "$LLVM70_PACKAGE/_mlir/_mlir_libs/libMLIRToLLVM70.so"
+          (cd "$RUNNER_TEMP" && python -m pytest -q mlir-tests --junitxml=results/candidate.xml)
+          python "$root/harness/.github/validation/llvm70-native-check.py" \
+            "$RUNNER_TEMP/build/lib/libMLIRToLLVM70.so" "$root/harness/.github/validation/load-volatile-aligned.mlir" \
+            "$RUNNER_TEMP/results/candidate"
+          python - <<'PY'
+          import os,re,xml.etree.ElementTree as ET
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])/'results'
+          cases=ET.parse(root/'candidate.xml').getroot().findall('.//testcase')
+          assert len(cases)>1
+          assert any(c.get('name')=='test_llvm70_translation_preserves_volatile_loads' and not list(c) for c in cases)
+          assert not any(c.find('failure') is not None or c.find('error') is not None for c in cases)
+          skipped=[(c.get('name'), c.find('skipped').get('message')) for c in cases if c.find('skipped') is not None]
+          assert all(name=='test_python315_empty_function_is_declaration' and 'Python 3.15' in reason for name,reason in skipped), skipped
+          loads=[line for line in (root/'candidate.ll').read_text().splitlines() if ' = load volatile ' in line]
+          assert len(loads)==3 and re.search(r'\balign 16\b',loads[0]), loads
+          print('MLIR cases:',len(cases),'skipped:',skipped)
+          print('FINAL_VOLATILE_AND_ALIGNMENT_PRESERVED')
+          PY
+          test "$(git rev-parse HEAD)" = 431f0e1671705ca7e6bdadf5400f718bf0b8b848
+          git diff --exit-code
